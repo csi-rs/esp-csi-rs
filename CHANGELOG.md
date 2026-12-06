@@ -4,6 +4,35 @@ All notable changes to `esp-csi-rs` are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the crate follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (pre-1.0: a minor bump may break).
 
+## [0.13.1]
+
+Four fixes found while benchmarking 0.13.0 on an ESP32-C6 with a power meter. No API or wire change;
+0.13.0 and 0.13.1 nodes pair with each other. Power figures are from the C6 at 20 dBm with a PPK2,
+`N=3` cold-boot runs; where a figure includes something other than the fix, it says so.
+
+### Fixed
+
+- **A timed ESP-NOW run can be stopped early.** `q` and `CsiNodeClient::send_stop` ended the
+  initiator or responder task, but with RX enabled on the async-logging path the run kept waiting in
+  `csi_data_collection`, which never watched the stop signal. The CLI stayed locked until
+  `--duration` ran out. The collector now ends on whichever comes first, the duration or a stop.
+- **The ESP-NOW initiator no longer busy-polls.** Its loop re-polled the receive pool on a timer:
+  every 20 us with RX only (50k wake-ups/s), every 1 us with neither task, and at least every
+  100 us while transmitting. It now sleeps until the next control frame is due or a frame arrives
+  (the pool already had a waker). The loop used to make an idle initiator draw more than a
+  transmitting one (310.9 mW against 299.9 mW at 100 Hz). Together with gating the unused
+  peripheral clocks, which is not part of this release, idle fell to 270.5 mW and the draw at
+  1000 Hz from 355.5 to 340.0 mW, and the on-air rate rose from 967 to 992 frames/s.
+- **The simplex peer no longer wakes a task per frame in its RX-only phase.** It copied every flood
+  frame into the receive pool and woke a task that only drained it. The receive callback now drops
+  them (the pool's raw-drop path) and the previous setting is restored when the run stops. 8.4 to
+  2.5 uJ per captured frame, with capture and loss unchanged.
+- **The station's ICMP flood backs off only after a refused send.** `run_icmp_flood` and
+  `run_icmp_flood_multi` also backed off whenever the next ping was not yet due, so the task woke
+  about 20k times a second at any rate (the `_burst` variant was already correct). At 100 Hz
+  the draw above idle falls from +31.2 mW to +11.0 mW, and at 1000 Hz the station reaches
+  929 pings/s instead of 774.
+
 ## [0.13.0]
 
 0.13 renames the node model to IEEE 802.11bf's terms. Where the standard has a word for a concept,

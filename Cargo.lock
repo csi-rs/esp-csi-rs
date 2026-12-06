@@ -863,7 +863,7 @@ dependencies = [
 
 [[package]]
 name = "esp-csi-rs"
-version = "0.13.0"
+version = "0.13.1"
 dependencies = [
  "cobs",
  "defmt 1.1.1",
