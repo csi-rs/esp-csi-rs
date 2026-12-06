@@ -534,6 +534,7 @@ pub(crate) async fn run_icmp_flood(
         }
         let unsolicited = ICMP_FLOOD_UNSOLICITED.load(Ordering::Relaxed);
         let mut burst_budget = ICMP_FLOOD_CATCH_UP_BURST;
+        let mut send_blocked = false;
         while now_us >= next_tx_us && burst_budget > 0 {
             burst_budget = burst_budget.saturating_sub(1);
             seq_counter = seq_counter.wrapping_add(1);
@@ -554,6 +555,7 @@ pub(crate) async fn run_icmp_flood(
                 now_us = Instant::now().as_micros();
             } else {
                 blocked = blocked.saturating_add(1);
+                send_blocked = true;
                 break;
             }
         }
@@ -577,10 +579,15 @@ pub(crate) async fn run_icmp_flood(
         }
 
         let until_tx = next_tx_us.saturating_sub(Instant::now().as_micros());
-        let wait_us = if burst_budget < ICMP_FLOOD_CATCH_UP_BURST {
-            until_tx.min(tx_interval_us / 4).max(1)
-        } else {
+        // Back off only after a send the
+        // full TX queue refused, as run_icmp_flood_burst does. The old test (`burst_budget` untouched)
+        // was also true when the next ping simply was not due yet, so between pings the task re-polled
+        // every ICMP_FLOOD_QUEUE_BACKOFF_US (50 us): ~20k wake-ups/s at any rate, +31 mW at 100 Hz on
+        // the ESP32-C6.
+        let wait_us = if send_blocked {
             ICMP_FLOOD_QUEUE_BACKOFF_US
+        } else {
+            until_tx.min(tx_interval_us).max(1)
         };
 
         if watch_dhcp {
@@ -688,6 +695,7 @@ pub(crate) async fn run_icmp_flood_multi(
         }
         let unsolicited = ICMP_FLOOD_UNSOLICITED.load(Ordering::Relaxed);
         let mut burst_budget = ICMP_FLOOD_CATCH_UP_BURST;
+        let mut send_blocked = false;
         while now_us >= next_tx_us && burst_budget > 0 {
             burst_budget = burst_budget.saturating_sub(1);
             seq_counter = seq_counter.wrapping_add(1);
@@ -709,6 +717,7 @@ pub(crate) async fn run_icmp_flood_multi(
                 now_us = Instant::now().as_micros();
             } else {
                 blocked = blocked.saturating_add(1);
+                send_blocked = true;
                 break;
             }
         }
@@ -747,10 +756,15 @@ pub(crate) async fn run_icmp_flood_multi(
         }
 
         let until_tx = next_tx_us.saturating_sub(Instant::now().as_micros());
-        let wait_us = if burst_budget < ICMP_FLOOD_CATCH_UP_BURST {
-            until_tx.min(tx_interval_us / 4).max(1)
-        } else {
+        // Back off only after a send the
+        // full TX queue refused, as run_icmp_flood_burst does. The old test (`burst_budget` untouched)
+        // was also true when the next ping simply was not due yet, so between pings the task re-polled
+        // every ICMP_FLOOD_QUEUE_BACKOFF_US (50 us): ~20k wake-ups/s at any rate, +31 mW at 100 Hz on
+        // the ESP32-C6.
+        let wait_us = if send_blocked {
             ICMP_FLOOD_QUEUE_BACKOFF_US
+        } else {
+            until_tx.min(tx_interval_us).max(1)
         };
 
         match select(STOP_SIGNAL.wait(), Timer::after_micros(wait_us)).await {
