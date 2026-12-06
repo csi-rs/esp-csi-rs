@@ -108,6 +108,11 @@ static WAKER: AtomicWaker = AtomicWaker::new();
 /// Driven by [`crate::set_raw_listen`] (which also enables raw CSI delivery).
 static RAW_DROP: AtomicBool = AtomicBool::new(false);
 
+/// Whether the raw-drop fast path is on (see [`set_raw_drop`]).
+pub fn raw_drop() -> bool {
+    RAW_DROP.load(Ordering::Relaxed)
+}
+
 /// Enable/disable raw-drop mode — see `RAW_DROP`. Set before the node starts.
 pub fn set_raw_drop(enabled: bool) {
     RAW_DROP.store(enabled, Ordering::Relaxed);

@@ -12,7 +12,7 @@
 //! wedges. Leaving the channel to a single transmitter is what maximizes CSI packets/sec versus
 //! the balanced bidirectional ESP-NOW mode.
 
-use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_futures::select::{Either3, select3};
 use embassy_time::{Duration, Instant, Timer};
 
 use esp_radio::esp_now::{BROADCAST_ADDRESS, EspNow};
@@ -29,9 +29,6 @@ use portable_atomic::Ordering;
 
 /// Discovery beacon period.
 const BEACON_PERIOD: Duration = Duration::from_secs(1);
-/// Max frames drained from the pool per RX wake-up (absorbs a full 802.11n
-/// AMPDU without holding the executor). Mirrors the responder RX-only cap.
-const RX_BURST_MAX_RX_ONLY: u16 = 64;
 /// Control-packet scratch buffer (4-byte magic + small postcard body).
 const BEACON_BUF_LEN: usize = 16;
 
@@ -123,24 +120,16 @@ pub async fn run_esp_now_simplex_peer(
 
     // ---- Phase 2: RX-only measure ------------------------------------------
     // CSI is captured by `capture_csi_info` for every flood frame the radio
-    // receives, independent of this drain. We drain purely so the 16-slot pool
-    // never stays full and the source-flood frames keep flowing.
-    loop {
-        match select(STOP_SIGNAL.wait(), crate::esp_now_pool::receive_async()).await {
-            Either::First(_) => {
-                log_ln!("STOP signal received, shutting down simplex peer...");
-                STOP_SIGNAL.signal(());
-                break;
-            }
-            Either::Second(_first) => {
-                let mut drained: u16 = 0;
-                while drained < RX_BURST_MAX_RX_ONLY {
-                    if crate::esp_now_pool::receive().is_none() {
-                        break;
-                    }
-                    drained = drained.saturating_add(1);
-                }
-            }
-        }
-    }
+    // receives, independent of the ESP-NOW payload, and nothing in this phase
+    // reads the payload. So discard flood frames inside the receive callback (the pool's raw-drop path)
+    // instead of copying each one into the pool and waking this task to drain it.
+    // On the ESP32-C6 that per-frame copy + wake cost ~7 uJ per frame (measured on a
+    // power meter). The previous raw-drop setting is restored when the run stops.
+    let was_raw_drop = crate::esp_now_pool::raw_drop();
+    crate::esp_now_pool::set_raw_drop(true);
+    while crate::esp_now_pool::receive().is_some() {} // frames queued before the switch
+    STOP_SIGNAL.wait().await;
+    log_ln!("STOP signal received, shutting down simplex peer...");
+    STOP_SIGNAL.signal(());
+    crate::esp_now_pool::set_raw_drop(was_raw_drop);
 }
