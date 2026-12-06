@@ -78,14 +78,25 @@ async fn c5_radio_settle() {
 async fn csi_data_collection(client: &mut CsiNodeClient, duration: u64) {
     #[cfg(any(feature = "async-print", feature = "auto"))]
     if crate::logging::logging::is_async_logging_active() {
-        with_timeout(Duration::from_secs(duration), async {
+        // End on whichever comes first: the duration, or a stop request (`q`,
+        // `CsiNodeClient::send_stop`). Without the stop arm the print loop only
+        // ended on the timeout, so an early stop left the run locked until
+        // `duration` elapsed.
+        let print_loop = with_timeout(Duration::from_secs(duration), async {
             loop {
                 client.print_csi_w_metadata().await;
             }
-        })
-        .await
-        .unwrap_err();
-        client.send_stop().await;
+        });
+        match select(STOP_SIGNAL.wait(), print_loop).await {
+            Either::First(_) => {
+                // Leave the signal set for the other tasks of the run to observe.
+                STOP_SIGNAL.signal(());
+            }
+            Either::Second(timed_out) => {
+                timed_out.unwrap_err();
+                client.send_stop().await;
+            }
+        }
         return;
     }
 
