@@ -8,7 +8,7 @@
 #[cfg(any(feature = "statistics", feature = "cpu-test-tx"))]
 use core::sync::atomic::Ordering;
 
-use embassy_futures::select::{Either, select};
+use embassy_futures::select::{Either, Either3, select, select3};
 use embassy_time::Instant;
 use embassy_time::Timer;
 use heapless::LinearMap;
@@ -37,7 +37,6 @@ use crate::espnow_phy::with_espnow_recv_suspended;
 use crate::{EspNowConfig, IOTaskConfig};
 
 const TX_BACKOFF_US: u64 = 200;
-const TX_WAIT_SLICE_US: u64 = 100;
 const ADAPT_UP_EVERY_SUCCESSES: u16 = 32;
 const ADAPT_DOWN_PERCENT: u64 = 25;
 const ADAPT_UP_PERCENT: u64 = 10;
@@ -293,6 +292,8 @@ pub async fn run_esp_now_initiator(
     #[cfg(feature = "cpu-test-tx")]
     let mut tx_buf = [0u8; ESP_NOW_MAX_DATA_LEN];
     let mut known_peers: LinearMap<[u8; 6], (), RX_TRACKED_PEERS_CAPACITY> = LinearMap::new();
+    // A frame that woke the wait below; handled first on the next pass.
+    let mut pending: Option<crate::esp_now_pool::PoolFrame> = None;
 
     loop {
         // CPU-test: steer the real TX loop from the experiment schedule. Rate
@@ -334,7 +335,7 @@ pub async fn run_esp_now_initiator(
                     break;
                 }
 
-                let Some(r) = crate::esp_now_pool::receive() else {
+                let Some(r) = pending.take().or_else(crate::esp_now_pool::receive) else {
                     break;
                 };
 
@@ -455,23 +456,40 @@ pub async fn run_esp_now_initiator(
             }
         }
 
+        // Sleep until the next control frame is due or a responder frame arrives (the pool's
+        // waker), instead of re-polling the pool on a timer. The old timer woke every 20 us with RX
+        // only (50k wake-ups/s, about +25 mW idle on the ESP32-C6), every 1 us with neither task,
+        // and at least every 100 us while transmitting.
         let wait_us = if io_tasks.tx_enabled {
-            let until_tx_us = next_tx_us.saturating_sub(Instant::now().as_micros());
-            let slice_div = if io_tasks.rx_enabled { 8 } else { 4 };
-            let slice_us = (tx_interval_us / slice_div).clamp(1, TX_WAIT_SLICE_US);
-            until_tx_us.min(slice_us).max(1)
-        } else if io_tasks.rx_enabled {
-            20
+            next_tx_us.saturating_sub(Instant::now().as_micros()).max(1)
         } else {
-            1
+            1_000_000 // nothing to send: wake on a frame or the stop signal (re-armed each second)
         };
-        match select(STOP_SIGNAL.wait(), Timer::after_micros(wait_us)).await {
-            Either::First(_) => {
-                log_ln!("STOP signal received, shutting down responder...");
-                STOP_SIGNAL.signal(());
-                break;
+        if io_tasks.rx_enabled {
+            match select3(
+                STOP_SIGNAL.wait(),
+                crate::esp_now_pool::receive_async(),
+                Timer::after_micros(wait_us),
+            )
+            .await
+            {
+                Either3::First(_) => {
+                    log_ln!("STOP signal received, shutting down responder...");
+                    STOP_SIGNAL.signal(());
+                    break;
+                }
+                Either3::Second(r) => pending = Some(r),
+                Either3::Third(_) => {}
             }
-            Either::Second(_) => {}
+        } else {
+            match select(STOP_SIGNAL.wait(), Timer::after_micros(wait_us)).await {
+                Either::First(_) => {
+                    log_ln!("STOP signal received, shutting down responder...");
+                    STOP_SIGNAL.signal(());
+                    break;
+                }
+                Either::Second(_) => {}
+            }
         }
     }
 
